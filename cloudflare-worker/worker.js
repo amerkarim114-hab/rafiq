@@ -1,5 +1,6 @@
 /**
- * Rafiq API - a thin Cloudflare Worker in front of Groq.
+ * Rafiq API - a thin Cloudflare Worker in front of Groq, with a Wikipedia
+ * lookup so the answer can carry a real source.
  *
  * The Groq key lives here as a secret, never in the page. The browser sends
  * the same OpenAI-style payload the page always sent; the Worker tries the
@@ -12,6 +13,20 @@ const ALLOWED = new Set([
   "https://amerkarim114-rafiq.static.hf.space",
   "https://amerkarim114-rafiq.hf.space"
 ]);
+const UA = "Rafiq/1.0 (+https://amerkarim114-rafiq.static.hf.space)";
+
+// A question worth looking up. Anything else is just conversation.
+const LOOKUP = /(\b(search|look up|who|what|when|where|which|how many|how much|why|facts?|news)\b|ابحث|بحث|مين|من هو|من هي|ما هو|ما هي|ايه هو|ايه هي|إيه هو|إيه هي|ايه |إيه |امتى|متى|فين|أين|كام|كم|ليه|ازاي|كيف|هل |اخبار|أخبار|معلومات|تاريخ)/i;
+const STOP = new Set([
+  "ايه", "إيه", "هو", "هي", "من", "في", "على", "عن", "ما", "هل", "مين", "امتى",
+  "متى", "فين", "أين", "ازاي", "كيف", "ليه", "لماذا", "قولي", "قوللى", "جاوبني",
+  "بالمصري", "المصدر", "و", "أو", "او", "يا", "النهاردة", "دلوقتي",
+  "وجاوبني", "جاوبني", "وقولي", "قولي", "قوللى", "عايز", "أعرف", "اعرف",
+  "عشان", "بس", "كده", "من فضلك", "لو سمحت", "يعني", "بقى",
+  "اتولد", "اتوفى", "مات", "عاش", "ولد", "اتجوز", "اشتغل", "أسس", "اسس", "عمل",
+  "what", "is", "the", "who", "when", "where", "why", "how", "of", "in", "on",
+  "tell", "me", "about", "please", "and", "or", "a", "an", "to", "for", "was"
+]);
 
 function cors(origin) {
   return {
@@ -21,6 +36,88 @@ function cors(origin) {
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
+}
+
+function searchQuery(text) {
+  const cleaned = String(text || "")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[?؟!.,،:;"'()]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const words = cleaned.split(" ").filter((w) => w.length > 1 && !STOP.has(w.toLowerCase()));
+  return (words.join(" ") || cleaned).slice(0, 160);
+}
+
+/** Top Wikipedia hits for a question: title, a short extract and the URL. */
+async function wikipedia(text) {
+  const query = searchQuery(text);
+  if (!query || query.length < 3) return [];
+  const lang = /[\u0600-\u06FF]/.test(text) ? "ar" : "en";
+
+  // Long questions make poor search terms, so try the full query and then
+  // shorter versions of it until Wikipedia returns something.
+  const words = query.split(" ").filter(Boolean);
+  const attempts = [query];
+  if (words.length > 3) attempts.push(words.slice(0, 3).join(" "));
+  if (words.length > 2) attempts.push(words.slice(0, 2).join(" "));
+
+  let pages = [];
+  for (const attempt of attempts) {
+    const searchUrl =
+      `https://api.wikimedia.org/core/v1/wikipedia/${lang}/search/page?q=` +
+      `${encodeURIComponent(attempt)}&limit=3`;
+    for (let tryNo = 0; tryNo < 2; tryNo += 1) {
+      try {
+        const response = await fetch(searchUrl, { headers: { "User-Agent": UA } });
+        if (!response.ok) {
+          // Wikimedia sometimes throttles a burst; one short retry is enough.
+          if (tryNo === 0) await new Promise((r) => setTimeout(r, 300));
+          continue;
+        }
+        const data = await response.json();
+        pages = (data.pages || []).slice(0, 3);
+        break;
+      } catch (e) {
+        if (tryNo === 0) await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    if (pages.length) break;
+  }
+  if (!pages.length) return [];
+
+  // Prefer the article whose title actually carries the question's words.
+  const terms = query.split(" ").filter((w) => w.length > 2);
+  const score = (page) => {
+    const title = String(page.title || "").toLowerCase();
+    const desc = String(page.description || "").toLowerCase();
+    return terms.reduce((n, term) => {
+      const t = term.toLowerCase();
+      return n + (title.includes(t) ? 2 : 0) + (desc.includes(t) ? 1 : 0);
+    }, 0);
+  };
+  pages = pages.slice().sort((a, b) => score(b) - score(a));
+
+  // No overlap between the question and the article title means Wikipedia
+  // matched on noise. Better to answer without a citation than to cite junk.
+  if (!pages.length || score(pages[0]) === 0) return [];
+
+  // One good source beats a list: pass the single most relevant article.
+  return pages.slice(0, 1)
+    .map((page) => {
+      const key = page.key || page.title || "";
+      const extract = String(page.excerpt || page.description || "")
+        .replace(/<[^>]*>/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 600);
+      if (!key || !extract) return null;
+      return {
+        title: page.title || key,
+        extract,
+        url: `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(key.replace(/ /g, "_"))}`
+      };
+    })
+    .filter(Boolean);
 }
 
 export default {
@@ -52,12 +149,37 @@ export default {
       });
     }
 
-    const messages = body.messages;
+    let messages = body.messages;
     if (!Array.isArray(messages) || !messages.length) {
       return new Response(JSON.stringify({ error: "messages required" }), {
         status: 400,
         headers: { ...cors(origin), "Content-Type": "application/json" }
       });
+    }
+
+    // Look the question up first, then hand the findings to the model.
+    const lastUser = [...messages].reverse().find((m) => m && m.role === "user");
+    const question = lastUser ? String(lastUser.content || "") : "";
+    let sources = [];
+    if (LOOKUP.test(question)) {
+      sources = await wikipedia(question);
+    }
+    if (sources.length) {
+      const notes = sources
+        .map((s) => `### ${s.title}\n${s.extract}\nالمصدر: ${s.url}`)
+        .join("\n\n");
+      messages = [
+        {
+          role: "system",
+          content:
+            "عندك تحت نتائج بحث حقيقية من ويكيبيديا اتجابت دلوقتي. " +
+            "استخدمها لو ليها علاقة بسؤال الشخص، واذكر رابط المصدر في آخر ردك " +
+            "في سطر منفصل بالشكل: المصدر: <الرابط>. " +
+            "لو النتائج مش ليها علاقة بالسؤال، اتجاهلها ومتقولش إنك بحثت.\n\n" +
+            notes
+        },
+        ...messages
+      ];
     }
 
     const payload = {
@@ -106,7 +228,8 @@ export default {
         "Content-Type": payload.stream
           ? "text/event-stream; charset=utf-8"
           : "application/json; charset=utf-8",
-        "X-Rafiq-Model": model
+        "X-Rafiq-Model": model,
+        "X-Rafiq-Sources": String(sources.length)
       };
       return new Response(response.body, { status: 200, headers });
     }
