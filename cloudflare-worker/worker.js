@@ -33,6 +33,7 @@ function cors(origin) {
     "Access-Control-Allow-Origin": origin,
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Expose-Headers": "X-Rafiq-Source-Url, X-Rafiq-Source-Title",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
@@ -46,6 +47,38 @@ function searchQuery(text) {
     .trim();
   const words = cleaned.split(" ").filter((w) => w.length > 1 && !STOP.has(w.toLowerCase()));
   return (words.join(" ") || cleaned).slice(0, 160);
+}
+
+/** Real web search through Tavily (free plan, no card). */
+async function webSearch(text, env) {
+  if (!env.TAVILY_API_KEY) return [];
+  const query = searchQuery(text) || String(text || "").slice(0, 160);
+  if (!query || query.length < 3) return [];
+  try {
+    const response = await fetch("https://api.tavily.com/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        api_key: env.TAVILY_API_KEY,
+        query,
+        max_results: 3,
+        search_depth: "basic",
+        include_answer: false
+      })
+    });
+    if (!response.ok) return [];
+    const data = await response.json();
+    return (data.results || [])
+      .filter((r) => r && r.url && (r.content || r.title))
+      .slice(0, 2)
+      .map((r) => ({
+        title: String(r.title || r.url).slice(0, 120),
+        extract: String(r.content || "").replace(/\s+/g, " ").slice(0, 700),
+        url: r.url
+      }));
+  } catch (e) {
+    return [];
+  }
 }
 
 /** Top Wikipedia hits for a question: title, a short extract and the URL. */
@@ -162,7 +195,8 @@ export default {
     const question = lastUser ? String(lastUser.content || "") : "";
     let sources = [];
     if (LOOKUP.test(question)) {
-      sources = await wikipedia(question);
+      sources = await webSearch(question, env);
+      if (!sources.length) sources = await wikipedia(question);
     }
     if (sources.length) {
       const notes = sources
@@ -172,9 +206,9 @@ export default {
         {
           role: "system",
           content:
-            "عندك تحت نتائج بحث حقيقية من ويكيبيديا اتجابت دلوقتي. " +
-            "استخدمها لو ليها علاقة بسؤال الشخص، واذكر رابط المصدر في آخر ردك " +
-            "في سطر منفصل بالشكل: المصدر: <الرابط>. " +
+            "عندك تحت نتائج بحث حقيقية من الويب اتجابت دلوقتي. " +
+            "استخدمها لو ليها علاقة بسؤال الشخص. " +
+            "متكتبش أي رابط ولا سطر 'المصدر:' في ردك — الواجهة بتعرض المصدر كزرار لوحدها. " +
             "لو النتائج مش ليها علاقة بالسؤال، اتجاهلها ومتقولش إنك بحثت.\n\n" +
             notes
         },
@@ -229,7 +263,13 @@ export default {
           ? "text/event-stream; charset=utf-8"
           : "application/json; charset=utf-8",
         "X-Rafiq-Model": model,
-        "X-Rafiq-Sources": String(sources.length)
+        "X-Rafiq-Sources": String(sources.length),
+        ...(sources.length
+          ? {
+              "X-Rafiq-Source-Url": encodeURIComponent(sources[0].url),
+              "X-Rafiq-Source-Title": encodeURIComponent(sources[0].title)
+            }
+          : {})
       };
       return new Response(response.body, { status: 200, headers });
     }
