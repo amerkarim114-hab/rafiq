@@ -1,0 +1,5 @@
+name = "rafiq-api"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+account_id = "b88fbc52cb6ae4a6d673ab63baebd611"
+workers_dev = true
